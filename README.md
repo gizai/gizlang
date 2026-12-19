@@ -1,13 +1,16 @@
 <div align="center">
 
-# Vok
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/vok-logo-dark.svg">
+  <img src="docs/images/vok-logo-light.svg" alt="Vok" width="280">
+</picture>
 
 **Build native command-line tools and live web apps with TypeScript syntax.**
 
 [Why Vok](docs/why-vok.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Learn](docs/learning.md) · [Discussions](https://github.com/vok-sh/vok/discussions)
 
 [![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Install Vok](https://img.shields.io/badge/install-native%20CLI-6458d6)](https://vok.sh/docs/quickstart)
+[![Install Vok](https://img.shields.io/badge/install-native%20CLI-6361ce)](https://vok.sh/docs/quickstart)
 
 </div>
 

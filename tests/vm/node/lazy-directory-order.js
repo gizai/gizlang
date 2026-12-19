@@ -1,7 +1,7 @@
 // Node's scandir binding sorts names and keeps each dirent type beside its name.
 const fs = require('fs');
 const path = require('path');
-const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'gizvm-readdir-'));
+const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'vokvm-readdir-'));
 for (const name of ['zeta', '_first', 'Beta', 'alpha', 'éclair']) {
     if (name === 'Beta') fs.mkdirSync(path.join(dir, name));
     else fs.writeFileSync(path.join(dir, name), '');

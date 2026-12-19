@@ -2067,7 +2067,7 @@ void vok_system_stream_pair(int32_t *status, Vok_Context *context, int64_t syste
      * standard input or output (SpawnOptions, Node's stdio pipes) reads and writes it as an ordinary file. */
     static volatile LONG pairs;
     wchar_t name[96];
-    swprintf(name, 96, L"\\\\.\\pipe\\gizlang-%lu-%ld", GetCurrentProcessId(), InterlockedIncrement(&pairs));
+    swprintf(name, 96, L"\\\\.\\pipe\\vok-%lu-%ld", GetCurrentProcessId(), InterlockedIncrement(&pairs));
     HANDLE server = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
                                      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, NULL);
     if (server == INVALID_HANDLE_VALUE) { out->first = uv_translate_sys_error(GetLastError()); return; }
