@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /* The Wasm host of the bare runtime (bare.c): wasm64 without a C library. The host grants writing bytes to its
- * standard output or error (`vok.write`), the clock (`vok.clock`), random bytes (`vok.random`) and the
+ * standard output or error (`giz.write`), the clock (`vok.clock`), random bytes (`vok.random`) and the
  * end of the run (`vok.quit`); a program reaches no file or socket. Memory grows by memory.grow. Besides a process
  * main, the host calls the entry module's exports between runs. */
 #include "bare.h"

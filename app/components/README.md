@@ -182,7 +182,7 @@ Each element enhances a table that the server wrote; without its module the tabl
   and `data-agg` choose a bounded reduction (bins, a 2D bin heatmap, time buckets, M4 lines or the top groups) that the database
   computes, so a chart of a billion rows reads a few thousand values. A click or a zoom is a pick that filters the elements of its
   `data-link`.
-- `src/voice.js` is `vok-voice`: talking with a chat agent (Vok Cloud). Pressed, it listens; a voice is recorded until
+- `src/voice.js` is `vok-voice`: talking with a chat agent (VokCloud). Pressed, it listens; a voice is recorded until
   a pause, sent through the element's file input and told with a `said` event (the page posts `Chat.spoken`). The
   sentences of the spoken answer (`<li data-url>`, Speech rows) play in order as they come. Talking over the answer
   stops the playing and fires `stop` (the page's `halt()`). Its decisions are plain functions in the same

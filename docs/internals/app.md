@@ -68,7 +68,7 @@ Thus the architecture has these independent responsibilities:
 | Domain schema and actions | `model/model.vok`, generated domain contracts | Server validation, forms and tool descriptions come from one declaration |
 | Persistent data and live changes | `model/data.vok` and `model/relay.vok` | The SQL store records changes with each transaction. |
 | Tasks and resource admission | `sdk/core/task.vok`, `sdk/core/system.vok`, existing runtime | Bounded lifetime, memory, output and concurrency |
-| Hosted projects and deployment | Vok Cloud (`stack/`), a user of the public API ([§8](#vok-apps-on-vokapp)) | Tenant isolation, immutable provenance and reversible publication |
+| Hosted projects and deployment | VokCloud (`stack/`), a user of the public API ([§8](#vok-apps-on-vokapp)) | Tenant isolation, immutable provenance and reversible publication |
 
 Composition does not require a monolith:
 
@@ -196,7 +196,7 @@ from `vok build --wasm`) and as one picture (`--shot`). Both hosts call the expo
 - **Requests.** A game asks a service as its person with `Game.request(ADDRESS, BODY)`: a POST of JSON whose answer
   comes in pieces (`Game.answer(ID)`). The host sends it (the cue `request`, `vok/render` `Cue`): the page's
   surface fetches with the page's cookies, and a window opens the address itself with the person's Giz token
-  (`VOK_TOKEN`). A page that embeds the game and names itself its gate (`?gate=1`) sends the request itself: the
+  (`GIZ_TOKEN`). A page that embeds the game and names itself its gate (`?gate=1`) sends the request itself: the
   surface posts `vok-surface:request` to it and takes `vok-studio:reply` pieces back. A made world's studio is one
   user of it (`game/service.vok`): the studio panel of the running world (`vokgame` `builder`, a
   `vok/ui` view with a tab for the agent's talk, the libraries and the scene's things) asks the world's
@@ -594,7 +594,7 @@ Coarse invalidation is the cost of the database version: one write makes every k
 - A generation that cannot start shows its reason over the page. A failed compile leaves the previous generation serving and shows its diagnostics (`Live.buildError()`). Each live host owns its diagnostic file. Tests: `tests/app/hot` and `tests/app/generation`.
 - `Web.doctor` lists the gaps of the setup (the shell, the asset graph, the disclosure audit, heavy files) as the `Problem`s that the graph reports.
 - Development and production differ in optimization and observability. They do not differ in routing, schema or security meaning.
-- `bench/compiler/live/run.vok` measures a generated program and `bench/compiler/live/desk.vok` the save-to-DOM time of the Vok Cloud workspace in a browser. A body-only edit is checked again in the resident compiler; every other edit is checked whole. Each generation logs its prepare, emit, test and link times.
+- `bench/compiler/live/run.vok` measures a generated program and `bench/compiler/live/desk.vok` the save-to-DOM time of the VokCloud workspace in a browser. A body-only edit is checked again in the resident compiler; every other edit is checked whole. Each generation logs its prepare, emit, test and link times.
 - The live worker removes CLI startup from warm edits. A worker build error keeps the worker and keeps the previous page with its diagnostics; only worker death causes a restart.
 - A direct Desk browser measurement (`desk/main.vok`, `/ml`, headless Chromium, warm resident worker) took 6,006 ms, 5,309 ms and 5,305 ms for three VHTML edits. The initial generation took 10,298 ms. Each edit kept the document, draft, focus, selection and CSS state. This is the current complete-object link cost, not a browser polling delay.
 
@@ -807,7 +807,7 @@ Product analytics and the server's spans are the same wide events
 - A job has explicit authority, deadline, output and recovery semantics.
 - Native resources and subprocesses are capabilities. They are not global environment access.
 - Public compiler workers and browser assets contain no tenant secrets.
-- Keep the existing project IDs, data, memberships and deployments through the Vok Cloud upgrade.
+- Keep the existing project IDs, data, memberships and deployments through the VokCloud upgrade.
 
 ## 8. Platform placement and deployment
 
@@ -854,7 +854,7 @@ Development and production converge on one verified generation transition:
 
 ### Vok Apps on VokApp
 
-A Vok App is an application that Vok Cloud hosts. It is an ordinary VokApp program.
+A Vok App is an application that VokCloud hosts. It is an ordinary VokApp program.
 
 **Dependency**
 
@@ -872,7 +872,7 @@ A Vok App is an application that Vok Cloud hosts. It is an ordinary VokApp progr
 - A deployment records the app artifact and the toolchain identity together. A rollback restores
   both. A change of the pin is a new generation ([Generation transition](#generation-transition)),
   with its tests.
-- The Vok Cloud host gives each app the `vokapp` of its own toolchain. It puts no framework source into the app
+- The VokCloud host gives each app the `vokapp` of its own toolchain. It puts no framework source into the app
   folder.
 
 **Sandbox**
@@ -880,7 +880,7 @@ A Vok App is an application that Vok Cloud hosts. It is an ordinary VokApp progr
 - The manifest that the platform writes grants the imports of the app. A `vok:` module is part
   of the toolchain. Thus the app needs no read access to a framework path.
 - The app reaches the database, the platform API and secrets only through the capabilities that
-  the host gives it. Its isolation stays as Vok Cloud defines it.
+  the host gives it. Its isolation stays as VokCloud defines it.
 
 **Owners that a hosted app uses**
 
@@ -897,8 +897,8 @@ A Vok App is an application that Vok Cloud hosts. It is an ordinary VokApp progr
 | Schema of records | Action contract, `ddl`, `migrate` | Hand-written `CREATE TABLE` for framework records |
 | Design tokens | `uiStyle` | A second palette |
 
-- Vok Cloud's own capabilities for an app (documents, jobs, feedback, the platform API) are a
-  Vok Cloud library on `vokapp`. They do not repeat a row of this table.
+- VokCloud's own capabilities for an app (documents, jobs, feedback, the platform API) are a
+  VokCloud library on `vokapp`. They do not repeat a row of this table.
 - A missing capability is a gap of its VokApp owner. Report it to the web maintainers with a reproduction. Do not
   add it to the hosted runtime.
 
@@ -912,7 +912,7 @@ A Vok App is an application that Vok Cloud hosts. It is an ordinary VokApp progr
 
 ### One project and CLI
 
-- One Vok project and CLI give editing, checks, runs, tests, inspection and publication, locally and in Vok Cloud Cloud.
+- One Vok project and CLI give editing, checks, runs, tests, inspection and publication, locally and in VokCloud Cloud.
 - Do not add a lock file only for the web, a project schema only for the cloud, or an action model only for agents.
 - Diagnostics show stable codes, source spans and actionable English messages.
 - Machine output separates validation failure, authority denial, resource admission, timeout and runtime failure. It never invents success.

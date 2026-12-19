@@ -196,7 +196,7 @@ ENV
 # The installer, `@COMMAND@ upgrade` and package reads send this token to gizstack.com.
 store_access() {
 	[ -n "$ACCESS" ] || return 0
-	config="${XDG_CONFIG_HOME:-$HOME/.config}/vokcloud"
+	config="${XDG_CONFIG_HOME:-$HOME/.config}/gizstack"
 	(umask 077 && mkdir -p "$config" && tmp=$(mktemp "$config/access-token.XXXXXX") && printf '%s\n' "$ACCESS" >"$tmp" && mv "$tmp" "$config/access-token") || fail "cannot store the access token in $config"
 }
 
@@ -207,7 +207,7 @@ resolve_access() {
 	KEY=$ACCESS
 	if [ -z "$KEY" ]; then KEY=$(printf '%s' "${VOK_ACCESS_TOKEN:-}" | tr -d ' \t\r\n'); fi
 	if [ -z "$KEY" ] && [ -n "${HOME:-}" ]; then
-		token_file="${XDG_CONFIG_HOME:-$HOME/.config}/vokcloud/access-token"
+		token_file="${XDG_CONFIG_HOME:-$HOME/.config}/gizstack/access-token"
 		if [ -r "$token_file" ]; then KEY=$(tr -d ' \t\r\n' <"$token_file" 2>/dev/null); fi
 	fi
 	case "$KEY" in *[!0-9a-z_]*) KEY='' ;; esac

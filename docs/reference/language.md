@@ -985,7 +985,7 @@ Hardware and domain packages are imported by their own names ([COMPILER](../inte
 | VokHW | `@vok/hw/NAME` (`@vok/hw`) | The machine, devices and their readings, GPUs and GPU kernels, NPUs, cameras, audio, video codecs |
 
 `vokhw` imports only the SDK. Separately installed components, such as GizAI, document their own modules on
-[Vok Cloud documentation](https://gizstack.com/docs/platform/ai-library). An import prefix says where a module resolves:
+[VokCloud documentation](https://gizstack.com/docs/platform/ai-library). An import prefix says where a module resolves:
 `vok/` is the SDK, and official `@vok/*` (or toolchain library) names resolve to their installed packages.
 
 ### `vok/core`

@@ -54,7 +54,7 @@ Sign in first
   real app, keep the secret in your database or in a protected file.
 - The example signs in without a password, to show the cookie flow only. Use
   `Crypto.argon2id` from `vok/crypto` if you store passwords (or the `@vok/app` auth module, which
-  does it for you), or deploy to Vok Cloud and use its sign-in.
+  does it for you), or deploy to VokCloud and use its sign-in.
 - Add the `Secure` attribute to the cookie when you serve HTTPS.
 
 ## Protect routes with one policy

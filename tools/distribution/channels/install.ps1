@@ -37,7 +37,7 @@
 	$Token = if ($env:VOK_ACCESS_TOKEN) { $env:VOK_ACCESS_TOKEN.Trim() } else { $ACCESS }
 	if ($Token -eq '') {
 		$ConfigHome = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $env:USERPROFILE '.config' }
-		$TokenFile = Join-Path $ConfigHome 'vokcloud\access-token'
+		$TokenFile = Join-Path $ConfigHome 'gizstack\access-token'
 		if (Test-Path $TokenFile) { $Token = (Get-Content -Raw $TokenFile -ErrorAction SilentlyContinue).Trim() }
 	}
 	if ($Token -ne '' -and $Token -notmatch '^[0-9a-z_]+$') { $Token = '' }

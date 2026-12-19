@@ -84,9 +84,9 @@ them. See [installation and platforms](docs/quickstart.md) and [Packages and com
 | Use GPUs, sensors and other devices | [Hardware](docs/guides/hardware.md) |
 | Emit freestanding / bare-metal code | [Freestanding CPUs](docs/guides/hardware.md#freestanding-cpus) |
 | Use JavaScript, Python, C or C++ | [Language interop](docs/guides/javascript-python.md) · [C and C++](docs/guides/c-cpp.md) |
-| Use Vok cloud services and Inference plugins | [Vok Cloud docs](https://gizstack.com/docs) |
+| Use Vok cloud services and Inference plugins | [VokCloud docs](https://gizstack.com/docs) |
 | Browse examples or a complete sample app | [Examples](examples/README.md) · [Labs](docs/labs/) · [vok-sh/vokbench](https://github.com/vok-sh/vokbench) (complete CLI + live web app) |
-| Run language models, or use Vok Cloud products | [Vok Cloud Inference](https://gizstack.com/inference) · [Vok Cloud docs](https://gizstack.com/docs) |
+| Run language models, or use VokCloud products | [VokCloud Inference](https://gizstack.com/inference) · [VokCloud docs](https://gizstack.com/docs) |
 
 Exact rules live in the [Reference](docs/reference/README.md); implementation details in
 [Platform architecture](docs/internals/platform.md), [Repository structure](docs/internals/repository.md) and
@@ -105,7 +105,7 @@ Everything in this repository is Apache-2.0 and builds and runs with no other co
 | VokHW | [`hw`](hw/README.md) | Cross-vendor CPU/GPU discovery, GPU kernel compiler and driver loader (CUDA PTX, AMD ROCm, Apple Metal), video codecs and hardware telemetry |
 | Polyglot VM | [`vm`](vm/README.md) | JavaScript/TypeScript, Python 3 (`libvokpython`), WebAssembly SIMD, Lua 5.1 and Node-API (`libvoknapi`) coroutine bridges |
 
-Vok Cloud also distributes optional prebuilt plugins that are free to use but not open source, distributed from [gizstack.com/packages](https://gizstack.com/packages). Nothing in this
+VokCloud also distributes optional prebuilt plugins that are free to use but not open source, distributed from [gizstack.com/packages](https://gizstack.com/packages). Nothing in this
 repository depends on them.
 
 ## Build from source
@@ -138,5 +138,5 @@ in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a chang
 who decides and how releases are made, and the [changelog](https://gizstack.com/changelog) for release notes.
 
 This repository is [Apache-2.0](LICENSE). Optional inference binaries such as `@vok/llm` and
-`@vok/ai-media` are separate products under the [Vok Cloud EULA](https://gizstack.com/license#vok-cloud-license).
+`@vok/ai-media` are separate products under the [VokCloud EULA](https://gizstack.com/license#vok-cloud-license).
 Check [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml) for third-party terms.

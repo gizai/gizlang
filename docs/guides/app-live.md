@@ -220,7 +220,7 @@ function main(): void {
   no context is needed. The pages have the bytes of the live pages.
 - Only static pages belong here. A page that depends on the person who asks (the session, the query) is
   served by its route.
-- Vok Cloud does this for the content pages of its own site: it writes `Content.staticPaths` after each deploy and
+- VokCloud does this for the content pages of its own site: it writes `Content.staticPaths` after each deploy and
   answers those paths from the files with `public, no-cache`.
 
 ## Scaling live views and feed polling

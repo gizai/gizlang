@@ -1,6 +1,6 @@
-// node drive.js CHROME VOK_URL WASM_URL RUNS: serves svelte/dist and
+// node drive.js CHROME GIZ_URL WASM_URL RUNS: serves svelte/dist and
 // solid/dist, starts CHROME headless with its DevTools protocol, and for each
-// version (Vok at VOK_URL, the same app with its rows in the browser
+// version (Vok at GIZ_URL, the same app with its rows in the browser
 // on Wasm at WASM_URL, Svelte 5, Solid) on a desktop profile and on a
 // phone profile (CPU 4x slower, 40 ms round trip) runs measure.js on the page
 // and load.js on pages opened with 1,000 rows. Prints one JSON object:

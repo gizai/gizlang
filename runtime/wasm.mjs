@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The Wasm host (runtime/wasm.c) for Node and browsers: it instantiates a wasm64 Vok program and grants it the
-// console it is given (vok.write), the clock, random bytes and the end of the run.
+// console it is given (giz.write), the clock, random bytes and the end of the run.
 //   const program = await instantiate(bytes);  // or a compiled WebAssembly.Module (Workers)
 //   program.call("act", input)  // an `export function act(input: bytes): bytes`
 //   program.main()              // a process main's exit status

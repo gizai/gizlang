@@ -266,7 +266,7 @@ asks as the person of the session and the Gate judges each read and write, and a
 `app.mount(m)` answers beside the pages: `m(own, context)` makes a serving thread's `Pages.Mount`, whose `answer(request, owner)`
 gives a reply plan for a request it takes (none: the pages answer it) and whose `upload(request)` takes, from its head alone, a
 request whose body it reads as it comes (`Pages.Upload` on the exchange). `owner` is true without sign-in, else for the owner's
-session. A mount streams both ways, so its bytes have no size limit and are never held whole: Vok Cloud serves its Drive, its S3
+session. A mount streams both ways, so its bytes have no size limit and are never held whole: VokCloud serves its Drive, its S3
 gateway and its office engine's WOPI calls this way (`desk/drive.vok`).
 
 `tbl.grid()` is the table as HTML: a `<vok-grid>` around a `<table>` with a head row of the field labels (`data-field` the name)
@@ -348,7 +348,7 @@ export function serve(brand: string): i64 {
 **On a terminal.** The same pages run on a terminal (`@vok/app/tui`, a front end of `@vok/app/host` `run`): the engine lays them out on a grid
 of cells of 8 x 16 CSS pixels, where every text is one cell high and a border one cell thick, and `@media (grid)` holds, so a
 page gives its terminal layout there (`1ch`, `1lh`). A box with a border is a frame of box-drawing characters, a picture is
-drawn as the terminal can. A program picks its front end, not its pages: `vok desk --terminal` is the Vok Cloud workspace on a terminal.
+drawn as the terminal can. A program picks its front end, not its pages: `vok desk --terminal` is the VokCloud workspace on a terminal.
 
 **Design tokens and themes.** The parts, the tokens (`app/theme/`), brand and tenant themes, and the cascade layers are in
 [Design screens with VokApp](../guides/design.md).

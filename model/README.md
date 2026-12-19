@@ -21,4 +21,4 @@ import * as Query from "@vok/model/query";
 
 - Guides: [Model your data](../docs/guides/model.md), [Data access](../docs/guides/data-access.md)
 - [Model reference](https://gizstack.com/docs/reference/model)
-- Platform concepts: [Vok Cloud platform](../docs/internals/platform.md), [Repository structure](../docs/internals/repository.md)
+- Platform concepts: [VokCloud platform](../docs/internals/platform.md), [Repository structure](../docs/internals/repository.md)

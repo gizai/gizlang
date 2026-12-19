@@ -95,7 +95,7 @@ export function area(width: i64, height: i64): i64 {
 
 From the parent folder, run `vok check geometry/main.vok`. Review every file in the package folder.
 Publication includes source files. Keep local configuration and credentials outside that folder.
-On Vok Cloud, run `giz auth login` with an account that can manage the organization.
+On VokCloud, run `giz auth login` with an account that can manage the organization.
 For CI, set `VOK_REGISTRY_TOKEN` in the job's secret store. This setting overrides the account sign-in.
 For a different HTTPS registry, use a token issued by that registry. Public packages can be read anonymously.
 The next command publishes publicly. Its last argument checks the name and version before upload.
