@@ -3455,7 +3455,7 @@ export function fromCube(cube, reduce, from, to) {
   const { lo, hi, buckets } = reduce.cube, w = (hi - lo) / buckets;
   const step = (v) => Math.max(0, Math.min(buckets - 1, Math.floor((v - lo) / w)));
   const s0 = step(from), s1 = step(to), names = cube.names.slice(1);
-  const kinds = names.filter((n) => n.startsWith("giz_")).map((n) => n.slice(4)), keys = names.length - kinds.length;
+  const kinds = names.filter((n) => n.startsWith("vok_")).map((n) => n.slice(4)), keys = names.length - kinds.length;
   const groups = new Map();
   const fold = (acc, part, v) => {
     if (v === null || v === undefined) return acc;
