@@ -3560,7 +3560,7 @@ Object.assign(VokGrid.prototype, {
         const col = this.meta.columns.find((q) => q.name === n);
         return el("small", {}, el("span", { class: "k", text: col?.label || n }), this.cardValue(col, p.get(row, n)));
       }));
-    if (drag) c.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/x-giz-row", JSON.stringify(k)); e.dataTransfer.effectAllowed = "move"; });
+    if (drag) c.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/x-vok-row", JSON.stringify(k)); e.dataTransfer.effectAllowed = "move"; });
     return c;
   },
   /** The value V of the column COL as a card shows it: choices as pills in the hue the grid gives them (choiceHue), the rest as text. */
@@ -3587,8 +3587,8 @@ Object.assign(VokGrid.prototype, {
     const box = el("div", { class: "lanes", role: "list" });
     const drop = async (lane, e) => {
       e.preventDefault();
-      const k = JSON.parse(e.dataTransfer.getData("text/x-giz-row") || "null");
-      if (k) await this.setField(k, conf.lane, lane === null ? null : wire(lane), e.dataTransfer.getData("text/x-giz-before") || undefined);
+      const k = JSON.parse(e.dataTransfer.getData("text/x-vok-row") || "null");
+      if (k) await this.setField(k, conf.lane, lane === null ? null : wire(lane), e.dataTransfer.getData("text/x-vok-before") || undefined);
     };
     const all = await Promise.all(lanes.map(async ([v, n]) => {
       const p = await this.panelRows([conf.title, conf.lane, ...shown], 50, [v === null ? { field: conf.lane, op: "null" } : { field: conf.lane, op: "eq", values: [wire(v)] }]);
@@ -3601,7 +3601,7 @@ Object.assign(VokGrid.prototype, {
       el("h3", {}, v === null ? "(empty)" : col.type === "boolean" ? (v === true || v === 1 || v === "1" || v === "true" ? "Yes" : "No") : display(v, col.type) || "(empty)", el("span", { text: fmtN(n) })));
       for (const row of p.rows) {
         const c = this.card(p, row, conf.title, shown.filter((n) => n !== conf.lane), true);
-        c.addEventListener("dragstart", (e) => e.dataTransfer.setData("text/x-giz-before", v === null ? "" : wire(v)));
+        c.addEventListener("dragstart", (e) => e.dataTransfer.setData("text/x-vok-before", v === null ? "" : wire(v)));
         c.addEventListener("keydown", (e) => {
           const to = e.key === "ArrowRight" ? li + 1 : e.key === "ArrowLeft" ? li - 1 : -1;
           if (!e.altKey || to < 0 || to >= all.length) return;
@@ -3733,14 +3733,14 @@ Object.assign(VokGrid.prototype, {
         ondragover: (e) => { e.preventDefault(); cell.classList.add("over"); }, ondragleave: () => cell.classList.remove("over"),
         ondrop: async (e) => {
           e.preventDefault(); cell.classList.remove("over");
-          const got = JSON.parse(e.dataTransfer.getData("text/x-giz-row") || "null");
+          const got = JSON.parse(e.dataTransfer.getData("text/x-vok-row") || "null");
           if (!got) return;
           const old = String(got.before ?? "");
           await this.setField(got.key, conf.date, dt === "date" ? d : d + old.slice(10), got.before);
         } }, el("span", { class: "d", text: String(day.getUTCDate()) }));
       for (const row of list.slice(0, 4)) {
         const ev = el("button", { type: "button", class: "ev", draggable: "true", text: display(p.get(row, conf.title)) || "(untitled)" });
-        ev.addEventListener("dragstart", (e) => e.dataTransfer.setData("text/x-giz-row", JSON.stringify({ key: p.key(row), before: wire(p.get(row, conf.date)) })));
+        ev.addEventListener("dragstart", (e) => e.dataTransfer.setData("text/x-vok-row", JSON.stringify({ key: p.key(row), before: wire(p.get(row, conf.date)) })));
         cell.append(ev);
       }
       if (list.length > 4) cell.append(el("button", { type: "button", class: "more", text: `+${list.length - 4}`, onclick: () => { this.addFilter(conf.date, { op: "between", values: [d, dt === "date" ? d : d + " 23:59:59.999"] }); this.setLayout("grid"); } }));
