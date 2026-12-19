@@ -71,11 +71,13 @@ Build the same entry point for the same target in separate output directories.
 ```sh
 vok build main.vok --release -o dist/server
 vok build main.vok --release --single-binary -o bundled/server
+VOK_BUILD_LEVEL=-Oz vok build main.vok --release --single-binary -o compact/server
 ```
 
 Compare all files required at runtime, including any `.so` and `.program` files beside the server.
 Keep the license notices with either package. A single executable can bundle the libraries and
-extract them at startup. It still contains the database engine. For a smaller SQLite app, import
+extract them at startup. It still contains the database engine. On a source build, `-Oz` optimizes
+for size. Measure throughput again before choosing that build. For a smaller SQLite app, import
 `@vok/app` and use the SQL store. Import `@vok/db/app` when you need embedded VokDB features
 such as indexed typeahead search.
 
