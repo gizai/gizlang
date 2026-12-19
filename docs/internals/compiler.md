@@ -1266,7 +1266,7 @@ parallelism:
 
 ### CI resource limits
 
-The execution host requires a systemd user manager. CI owns `gizlang-ci.slice` on that host:
+The execution host requires a systemd user manager. CI owns `vok-ci.slice` on that host:
 
 | Limit | Value |
 | --- | --- |
@@ -1279,7 +1279,7 @@ The execution host requires a systemd user manager. CI owns `gizlang-ci.slice` o
 - Bootstrap, dependency installation, test builds and delegated suite scopes all join this slice.
 - CI sets `VOK_THREADS=1`.
 - `$VOK_CI/runner.lock` serializes coordinator runs. On the execution host,
-  `$XDG_RUNTIME_DIR/gizlang-ci-admission.lock` protects the slice.
+  `$XDG_RUNTIME_DIR/vok-ci-admission.lock` protects the slice.
 - CI runs where builds and tests run. The coordinator writes a temporary slots file with only the
   remote `build` hosts of `VOK_SLOTS_CONFIG`. The slot scheduler
   selects the host with the most free slots and memory, and waits while all are full.

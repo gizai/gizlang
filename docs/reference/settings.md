@@ -68,7 +68,7 @@ fails when the code reads a variable that the table does not have.
 | Variable | Effect | Read by |
 | --- | --- | --- |
 | `VOK_BROWSER` | Chromium that browser tests drive; unset, it is the newest headless shell in ~/.cache/ms-playwright. | test |
-| `VOK_CI` | Folder of the CI runner, where results and locks are kept; unset, it is ~/.cache/gizlang-ci. | ci |
+| `VOK_CI` | Folder of the CI runner, where results and locks are kept; unset, it is ~/.cache/vok-ci. | ci |
 | `VOK_LIVE_TESTS` | Set to 1 to run the test files of each live edit in --fast mode, which otherwise skips them. | live |
 | `VOK_STACK` | Path of a second checkout whose tests and ci rules run with this toolchain; by default, none. | test, ci, structure |
 | `VOK_TESTDATA_PUBLIC` | Public base URL of the test data that tests/data.lock names; by default the vok-testdata repository on GitHub. | data, test |

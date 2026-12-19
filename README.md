@@ -2,12 +2,12 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/vok-logo-dark.svg">
-  <img src="docs/images/vok-logo-light.svg" alt="Vok" width="280">
+  <img src="docs/images/vok-logo-light.svg" alt="Vok" width="270">
 </picture>
 
 **Build native command-line tools and live web apps with TypeScript syntax.**
 
-[Why Vok](docs/why-vok.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Learn](docs/learning.md) · [Discussions](https://github.com/vok-sh/vok/discussions)
+[Why Vok](docs/why-vok.md) · [In Production](docs/production.md) · [Docs](docs/README.md) · [Quickstart](docs/quickstart.md) · [Examples](examples/README.md) · [Learn](docs/learning.md) · [llms.txt](llms.txt) · [Discussions](https://github.com/vok-sh/vok/discussions)
 
 [![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Install Vok](https://img.shields.io/badge/install-native%20CLI-6361ce)](https://vok.sh/docs/quickstart)
@@ -18,9 +18,8 @@
 > gizstack.com is [vok.sh](https://vok.sh). An install from before keeps working: when the first Vok release is out,
 > `giz upgrade` moves `~/.giz` to `~/.vok` with its apps, models and settings. [What changed](https://vok.sh/renamed)
 
-Vok compiles `.vok` programs through LLVM to native code. The name comes from *invoke*: one command, `vok`, invokes
-every step, from check and test to build, deploy and serve.
-Start with a small program, then use the same CLI for a web app with typed forms and live updates.
+Vok compiles TypeScript (`.ts`) and Vok (`.vok`) programs through LLVM to standalone native binaries (~1.2 MB, sub-millisecond startup). The name comes from *invoke*: one command, `vok`, invokes every step, from check and test to build, deploy and serve.
+Start with an unmodified `.ts` file using standard `node:*` and Web APIs, then grow into `.vok` systems code, live web apps, and GPU kernels with the same CLI.
 
 - **One language from the web page to the GPU.** Pages, storage, services and kernels share one type checker and one
   profiler, so neither you nor a coding agent has to cross a Python, C++ or JavaScript boundary to change them.
@@ -47,20 +46,21 @@ curl -fsSL https://vok.sh/install | sh
 irm https://vok.sh/install.ps1 | iex
 ```
 
-Start with a native project (`main.vok` and `vok.json`). The first run fetches the compiler and native tools.
-On Linux x64, expect about 100 MiB of downloads and over 320 MiB on disk. Check sizes with `vok component list`.
+Compile and run a standard TypeScript file natively (no rewrite; runs identically on Node 24, Bun, and `vok`). The first run fetches the compiler and native tools (on Linux x64, ~100 MiB download, ~320 MiB on disk; check with `vok component list`):
+
+```sh
+vok init my-app --template todo && cd my-app
+vok run app.ts                 # run natively (or: vok build --release app.ts -o app)
+vok live app.ts                # live web app on http://127.0.0.1:8080
+```
+
+Or start a native `.vok` project (`main.vok` and `vok.json`):
 
 ```sh
 vok init hello && cd hello && vok run main.vok
 ```
 
-The Todo template uses TypeScript syntax and npm conventions (`app.ts` and `package.json`).
-Run it with the same CLI from a separate directory. The first run fetches the web libraries.
-
-```sh
-vok init my-app --template todo
-cd my-app && vok live app.ts
-```
+Using a coding agent? Point it at [`llms.txt`](llms.txt) (1-page cheat sheet for `.ts` + `node:*` APIs and Vok differences).
 
 Open `http://127.0.0.1:8080` in two tabs and edit a todo: the other tab updates at once ([Todo lab](docs/labs/todo-app.md)).
 For more code, browse [examples/](examples/README.md) or explore a complete open-source sample application in
