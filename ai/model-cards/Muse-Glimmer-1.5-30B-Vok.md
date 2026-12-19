@@ -51,7 +51,7 @@ The main benefit is a **ready-to-load text package**. You get the target and ass
 
 We repeated the conversion from the pinned BF16 target and assistant on this machine. Both converted weight files matched the published SHA-256 digests byte for byte. The package avoids repeating that conversion. We did not run a resident BF16 model on 32 GB or measure a decode speedup against it.
 
-**On the same RTX 5090**, the median single-stream code result was **218.6 vs 200.7 tokens/s** (+8.9%) compared with importing Meta NVFP4 into Vok. The ranges overlap. At 32 concurrent requests the rates were effectively tied. The Meta NVFP4 import led on JSON and 16-way throughput. Choose by workload and precision needs.
+**Weight comparison in Vok.** On the same RTX 5090, the median single-stream code result was **218.6 vs 200.7 tokens/s** (+8.9%) compared with importing Meta NVFP4 into Vok. The ranges overlap. At 32 concurrent requests the rates were effectively tied. The Meta NVFP4 import led on JSON and 16-way throughput. Choose by workload and precision needs.
 
 ## Start a local server
 
@@ -86,7 +86,39 @@ Slots share a KV pool. A context setting is a limit per request. It does not res
 If you see frequent restores, reduce concurrent long prompts or shorten the context.
 Keep the same prompt, sampler and output length when you compare settings.
 
-## RTX 5090 · full benchmark
+## Inference engines on one RTX 5090 with DFlash-2
+
+We ran the [official VokBench 0.2.0 client](https://github.com/vok-sh/vokbench/commit/a68fde95145e7fdd8ef939df53d52966563c7d29) on the GPU host, over loopback HTTP. One full suite per configuration on 19 December 2026 UTC. We used the same 600 W RTX 5090, systems prompts, output limits, 32 slots and a 32,768-token per-request limit. Prefix reuse was off. Each server passed arithmetic, JSON schema and long-context retrieval. All 33 measurements reported zero request errors. These checks cover basic functionality only.
+
+Each cell shows **tokens/s / time to first token in ms**. The two prefill rows report input tokens/s. All other rows report output tokens/s. Concurrent rows use aggregate throughput and median time to first token. Follow a rate to the submitted run. The site marked these submissions unverified.
+
+| VokBench workload | Vok | llama.cpp | vLLM |
+|---|---:|---:|---:|
+| solo-conv | [72.2](https://bench.vok.sh/runs/run-01a28f6fe92f9ce41c5f) / 22 | [201.4](https://bench.vok.sh/runs/run-01a28f6cb2f7698cab89) / 80 | [123.4](https://bench.vok.sh/runs/run-01a28f83e1bed6731cc1) / 54 |
+| solo-prose | [125.2](https://bench.vok.sh/runs/run-01a28f6fe9307a13e409) / 22 | [125.3](https://bench.vok.sh/runs/run-01a28f6cb2f9703f796c) / 76 | [135.7](https://bench.vok.sh/runs/run-01a28f83e1c008cf3336) / 54 |
+| solo-code | [220.4](https://bench.vok.sh/runs/run-01a28f6fe931ce4f77d1) / 22 | [373.7](https://bench.vok.sh/runs/run-01a28f6cb2faa88e1829) / 76 | [463.7](https://bench.vok.sh/runs/run-01a28f83e1c1fcabd236) / 54 |
+| solo-json | [330.2](https://bench.vok.sh/runs/run-01a28f6fe9320763e948) / 22 | [478.8](https://bench.vok.sh/runs/run-01a28f6cb2fc9ea91fe2) / 82 | [515.5](https://bench.vok.sh/runs/run-01a28f83e1c2af69ef70) / 55 |
+| prefill-2k | [14,162.9](https://bench.vok.sh/runs/run-01a28f6fe93206b0d9fe) / 178 | [3,756.7](https://bench.vok.sh/runs/run-01a28f6cb2fd254531c1) / 674 | [9,274.7](https://bench.vok.sh/runs/run-01a28f83e1c32cf7becf) / 273 |
+| prefill-16k | [11,986.9](https://bench.vok.sh/runs/run-01a28f6fe933f4d47690) / 1,603 | [4,136.4](https://bench.vok.sh/runs/run-01a28f6cb2febc508721) / 4,648 | [9,030.5](https://bench.vok.sh/runs/run-01a28f83e1c4351037f6) / 2,129 |
+| parallel-4x | [361.1](https://bench.vok.sh/runs/run-01a28f6fe934310df8ad) / 55 | [299.2](https://bench.vok.sh/runs/run-01a28f6cb2fef594226c) / 250 | [428.2](https://bench.vok.sh/runs/run-01a28f83e1c56274d596) / 134 |
+| parallel-8x | [566.2](https://bench.vok.sh/runs/run-01a28f6fe945fd8877c3) / 66 | [372](https://bench.vok.sh/runs/run-01a28f6cb2ffea8d6ead) / 381 | [704.3](https://bench.vok.sh/runs/run-01a28f83e1c719f2cea8) / 208 |
+| parallel-16x | [837.8](https://bench.vok.sh/runs/run-01a28f6fe948d71d735b) / 143 | [406.2](https://bench.vok.sh/runs/run-01a28f6cb30000b6361d) / 753 | [872](https://bench.vok.sh/runs/run-01a28f83e1c8d3706b1d) / 347 |
+| parallel-32x | [1,343.6](https://bench.vok.sh/runs/run-01a28f6fe949252ad747) / 225 | [424.8](https://bench.vok.sh/runs/run-01a28f6cb301119a9dc4) / 1,551 | [1,020.8](https://bench.vok.sh/runs/run-01a28f83e1c80ae8c9af) / 673 |
+| agents-32x | [260.7](https://bench.vok.sh/runs/run-01a28f6fe94a89b4c453) / 232 | [381.7](https://bench.vok.sh/runs/run-01a28f6cb302153afc10) / 651 | [739.2](https://bench.vok.sh/runs/run-01a28f83e1ca3ed7b342) / 109 |
+
+**Where each configuration led.** Vok had the highest prefill rates and the shortest first-token latency on the single-stream tests. On 32 simultaneous requests, Vok delivered 31.6% more aggregate output tokens/s than vLLM and 3.16× the rate of llama.cpp. With staggered agent requests, vLLM led at 739.2 tokens/s. Peak active requests were 31 for Vok and 32 for the other two. vLLM also led on single-stream code at 463.7 tokens/s. Each server generated 384 code tokens. llama.cpp led on single-stream chat.
+
+These results compare serving configurations. Precision, chat templates, token counts, draft acceptance and generated answers can differ. A faster result on one prompt does not establish a quality advantage or a general ranking.
+
+- **Vok** `82df42c55` ran the package on this page with KV8, `--rows 1024 --prefix off --draft block --drafts 127`. The server uses the DFlash-2 assistant and can reuse longer matching spans.
+- **llama.cpp** [b13522](https://github.com/ggml-org/llama.cpp/releases/tag/b13522) ran Meta’s [Q4_K target and draft GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa) with full GPU offload, Flash Attention, Q8_0 K and V, 131,072 shared positions, `--spec-type draft-dflash2 --spec-draft-n-max 15` and `--skip-chat-parsing`.
+- **vLLM** 0.35.0 used the [model implementation from PR 75696](https://github.com/vllm-project/vllm/pull/75696/commits/9a768a06047ee64ea7c9b8598d4f3c67e3174162) linked in [Meta’s setup guide](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/GETTING_STARTED.md). The stock wheel could not load the packed embeddings. We used Meta’s NVFP4 target, FP8 KV and [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/tree/29586efd3008f8df8f0c6fd573ec283e3cd85e43) with 15 speculative tokens. We set `--language-model-only --gpu-memory-utilization 0.94 --no-enable-prefix-caching --max-num-seqs 32 --max-model-len 32768`. The engine reported 559,124 KV positions. The Vok pool held 455,200. These are allocator estimates. The tests used shorter requests.
+
+For direct answers on llama.cpp and vLLM we used the [Meta template](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/blob/10be8b0abc62ea899ac715f7d9ad29517b203604/chat_template.jinja) with the generation suffix `<|start|>assistant to=user<|message|>`. The client used `vokbench run --url http://127.0.0.1:8000 --suite full --concs 4,8,16,32 --no-thinking` for each server.
+
+The timings exclude server startup. On this host vLLM reported 1,139.8 seconds for profiling, cache creation and warmup. FlashInfer built kernels locally on first use. Cached or precompiled installations can start faster.
+
+## RTX 5090 · weight sources in Vok
 
 **Tested at the card’s maximum factory limit.** NVIDIA reported **600 W** for the default, configured, enforced and maximum limits. No lower rental cap was applied. We used the same physical GPU for both columns. The telemetry table shows when the card reached the firmware limit.
 
@@ -105,7 +137,7 @@ Keep the same prompt, sampler and output length when you compare settings.
 
 Three consecutive suites per configuration, A then B, on 19 December 2026 UTC. All six runs passed arithmetic, JSON schema and needle retrieval. They completed 66 workload measurements and 145,876 output tokens with zero reported request errors. Each throughput cell shows the **median (minimum–maximum)** in tokens/s. Δ compares the medians, relative to B. Time to first token (TTFT) is in milliseconds, **A / B**. For parallel requests the timing columns show the medians of the three trial p50 and p95 values.
 
-| Workload | A · Vok | B · Meta NVFP4 | Δ | TTFT p50 (ms) | p95 (ms) |
+| Workload | A · Vok package | B · Vok with Meta NVFP4 | Δ | TTFT p50 (ms) | p95 (ms) |
 |---|---:|---:|---:|---:|---:|
 | Chat | 96.8 (73.9–97.3) | 93.9 (93.9–107.9) | +3.1% | 23 / 24 | — |
 | Prose | 95.5 (94.5–112.0) | 96.3 (88.5–128.1) | -0.8% | 23 / 22 | — |
@@ -128,7 +160,7 @@ Three consecutive suites per configuration, A then B, on 19 December 2026 UTC. A
 
 We also ran one greedy HTTP request per prompt with a 640-token limit, the same 32-slot servers and prefix reuse off. The client measured decode after the first token. Output lengths varied. These are generation speed checks, not tests of program correctness.
 
-| New implementation | Vok tokens/s | Meta NVFP4 tokens/s | Output tokens (A / B) |
+| New implementation | Vok package tokens/s | Vok with Meta NVFP4 tokens/s | Output tokens (A / B) |
 |---|---:|---:|---:|
 | Rust · overlap sweep | 222 | 189 | 640 / 640 |
 | TypeScript · worker pool | 197 | 176 | 597 / 640 |
