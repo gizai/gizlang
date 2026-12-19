@@ -120,8 +120,8 @@ process. `node app.ts` or `bun app.ts` runs the same files on Node or Bun.
 ## An agent uses the table tools
 
 `GET /_tools` lists the five tools of the `Todo` table, each with a JSON Schema of its input. An agent marks a task done
-with `update_Todo`, and reads or adds tasks with the other four. The agent calls one with `POST /_a/NAME` and a JSON body,
-such as `{"id":"...","text":"...","done":true}` for `update_Todo`. The call runs as the person of the request, through the
+with `update_todos`, and reads or adds tasks with the other four. The agent calls one with `POST /_a/NAME` and a JSON body,
+such as `{"id":"...","text":"...","done":true}` for `update_todos`. The call runs as the person of the request, through the
 same rules as the page.
 
 ## Next steps

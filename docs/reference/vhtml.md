@@ -302,6 +302,11 @@ table `T`, each with a JSON Schema of its input from the same Shape (so a limit 
 body runs one. A tool runs as the person of the request through the Gate, reads at most the rows a page reads, and refuses with the same
 statuses and a JSON reason. A call must be `application/json`, so a form on another site cannot make it.
 
+`T` is the stored table name in both languages. A record named `Todo` stored in `todos` uses `add_todos`.
+Clients of older type-based routes should read the new name from `/_tools`. The same entries appear in
+`/_contract` under `actions`. Each entry gives the HTTP method, path and access rules in `request`.
+`output_schema` describes the value. `response_schema` covers success, redirection and rejection.
+
 **An action by its contract.** A page's function calls an action of the app that hosts it by its name, input and answer types:
 `Pages.call<I, O>(context, "listComputers", input)` (the context of any table of the page). It runs as the person of the request,
 and a refusal is thrown as the action said it. So a page needs only the contract, and each app that hosts it provides the action:
